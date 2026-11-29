@@ -101,7 +101,7 @@ import numpy as np
 SR = 44100
 
 # Seconds from clip start (== trial image onset) to the onset of the noun.
-# MUST match LABEL_NOUN_ONSET_SECONDS in src/config.js - that constant is
+# MUST match LABEL_NOUN_ONSET_SECONDS in dist/experiment.js - that constant is
 # what the analysis will time-lock to, and nothing enforces the match.
 TARGET_NOUN_ONSET = 3.0
 

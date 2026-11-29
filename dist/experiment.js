@@ -45,6 +45,14 @@ const AG_VIDEO_SECONDS = 6.25;
 
 const AG_VIDEO_SUBFOLDER = 'AG_videos';
 
+// Lookit runs a frame's generateProperties when the frame is initialized. This
+// one stops the stimulus re-warm timer (installStimulusPreload) once there is
+// nothing left to keep fresh, and returns {} so no frame properties change.
+// It is set on the stop-recording frame (normal end) AND on the closing router
+// (Escape -> Exit skips the stop frame and lands there). Safe to run twice.
+const STOP_STIMULUS_REWARM =
+  'function () { if (window.__stimulusPreloadTimer) { window.clearInterval(window.__stimulusPreloadTimer); window.__stimulusPreloadTimer = null; } return {}; }';
+
 // How long exp-lookit-stop-recording will wait for the whole-session video
 // to finish uploading before giving up and moving on.
 const SESSION_MAX_UPLOAD_SECONDS = 300;
@@ -62,7 +70,11 @@ const TRIAL_IMAGE_MARGIN_PERCENT = (7 / 445) * 100;
 const TRIAL_IMAGE_LEFT_MARGIN_PERCENT = TRIAL_IMAGE_MARGIN_PERCENT;
 const TRIAL_IMAGE_RIGHT_LEFT_PERCENT = 100 - TRIAL_IMAGE_MARGIN_PERCENT - TRIAL_IMAGE_WIDTH_PERCENT;
 
-const STIMULI_BASE_URL = 'https://github.com/scaffolding-of-cognition-team/visual-saliency-chs/raw/main/stimuli/';
+// raw.githubusercontent.com directly, NOT github.com/.../raw/...: the latter
+// answers every request with an uncacheable 302 redirect first, which adds a
+// full round trip to every image, label and attention-getter fetch even when
+// the file is already cached.
+const STIMULI_BASE_URL = 'https://raw.githubusercontent.com/scaffolding-of-cognition-team/visual-saliency-chs/main/stimuli/';
 
 // Subfolder under STIMULI_BASE_URL holding the trial images.
 const TRIAL_IMAGE_SUBFOLDER = 'Toys';
@@ -177,8 +189,9 @@ function getAllPairs() {
 
 // ---- src/randomization.js ----
 // Seeded trial-set generation. every pair appears once, in a
-// seeded per-child random order. Side assignment mirrors MATLAB exactly:
-// IID Bernoulli(0.5) per trial, no forced split.
+// seeded per-child random order. Target side is balanced within each child
+// (a shuffled bag: exactly 30 left / 30 right), unlike MATLAB, which draws
+// each trial's side independently.
 
 
 // Small deterministic PRNG (mulberry32, seeded via xmur3 string hashing).
@@ -357,8 +370,10 @@ function chooseSessionTrials(allPairs, rng) {
 
 // Returns an ordered array of trial-unit plans:
 //   { pairID, imageA, imageB, sideOfA, attentionGetter, isiSeconds }
-// Exactly one of attentionGetter / isiSeconds is non-null per trial: an AG
-// replaces the ISI (MATLAB's Post_wait covers that gap instead).
+// isiSeconds is non-null for every trial except the first (nothing precedes
+// it), and attentionGetter is non-null when an AG plays AFTER that ISI -
+// MATLAB runs its ISI loop after every trial's images, then the next
+// trial's attention getter (if any), then the next images.
 // TWO INDEPENDENT RNG STREAMS, and the split is deliberate:
 //
 //   childRng   - pair order, side assignment, ISI durations. Seeded from
@@ -439,7 +454,9 @@ function generateSessionPlan(seeds, allPairs, options = {}) {
     // matches Experiment_Simsom_LWL.m's Parameters.ISI = [1, 2].
     const isiDraw =
       Math.round((isiRange[0] + childRng() * (isiRange[1] - isiRange[0])) * 1000) / 1000;
-    const isiSeconds = attentionGetter ? null : isiDraw;
+    // The draw above always happens (even for trial 1) so childRng's stream,
+    // and so every pair/side/ISI, is unchanged by whether an AG fires.
+    const isiSeconds = isFirstTrial ? null : isiDraw;
 
     plan.push({
       pairID: pair.pairID,
@@ -521,6 +538,8 @@ function buildStopRecordingFrame() {
     kind: 'exp-lookit-stop-recording',
     backgroundColor: BACKGROUND_COLOR,
     displayFullscreen: true,
+    // Right after trial 60. See STOP_STIMULUS_REWARM.
+    generateProperties: STOP_STIMULUS_REWARM,
     sessionMaxUploadSeconds: SESSION_MAX_UPLOAD_SECONDS,
     // The child is done by this point, so an upload progress bar is
     // useful to the parent rather than a distraction.
@@ -600,14 +619,17 @@ function buildTrialImageFrame(trial, trialNumber) {
 function buildTrialGroup(trial, index) {
   const frameList = [];
 
-  // An attention getter REPLACES the ISI rather than preceding it, matching
-  // the MATLAB script: its AG block ends with `pause(Post_AG_wait)` (0.25s,
-  // baked into the tail of every AG clip) and then the trial starts
-  // immediately. Only trials with no AG get the 1-2s blank ISI.
+  // MATLAB order (Experiment_Simsom_LWL.m): after a trial's images the ISI
+  // loop runs, then the next trial's attention getter (if one fires), then
+  // the next images. So every trial but the first begins with the blank
+  // 1-2s ISI, and an AG, when drawn, follows it. The AG clip carries its own
+  // 0.25s Post_wait tail (MATLAB's pause(Post_AG_wait)), after which the
+  // images start immediately.
+  if (trial.isiSeconds != null) {
+    frameList.push(buildIsiFrame(trial.isiSeconds));
+  }
   if (trial.attentionGetter) {
     frameList.push(buildAttentionGetterFrame(trial.attentionGetter));
-  } else {
-    frameList.push(buildIsiFrame(trial.isiSeconds));
   }
 
   // 1-60, zero-padded - shared by the group id and the trial frame id.
@@ -1178,6 +1200,9 @@ const STUDY_DEBRIEF = {
 // on the last screen of the study.
 const CLOSING_ROUTER = {
   kind: 'exp-lookit-images-audio',
+  // Escape -> Exit skips the stop-recording frame and lands here first, so
+  // stop the re-warm timer here too. See STOP_STIMULUS_REWARM.
+  generateProperties: STOP_STIMULUS_REWARM,
   images: [],
   durationSeconds: 0.1,
   autoProceed: true,
@@ -1301,9 +1326,22 @@ function installExitFullscreenOnExitSurvey() {
   if (leaveFullscreenIfExitSurveyShowing()) observer.disconnect();
 }
 
+// Lookit's CSS gives every trial image (img.story-image) a 15px rounded
+// corner and a 5px transparent border. MATLAB draws the toys as plain
+// sharp-cornered squares, so remove the rounding. The border is left alone:
+// it shrinks the picture by 10px, which keeps it closest to MATLAB's size
+// (about 537px vs 534px on a 1440px-wide screen).
+function installSharpImageCorners() {
+  if (typeof document === 'undefined') return;
+  if (document.getElementById('trial-image-sharp-corners')) return;
+  const style = document.createElement('style');
+  style.id = 'trial-image-sharp-corners';
+  style.textContent = 'img.story-image { border-radius: 0 !important; }';
+  (document.head || document.documentElement).appendChild(style);
+}
+
 // Removes the attention getter's letterbox strips by letting the clip
 // fill the frame, so no CSS background is visible inside an AG at all.
-
 function installVideoFillsFrame() {
   if (typeof document === 'undefined') return;
   if (document.getElementById('ag-video-fill')) return;
@@ -1313,6 +1351,33 @@ function installVideoFillsFrame() {
   // object-fit: contain, so this needs !important to win.
   style.textContent = '#player-video { object-fit: fill !important; }';
   (document.head || document.documentElement).appendChild(style);
+}
+
+// Records the microphone raw: no echo cancellation, noise suppression or
+// automatic gain. The browser applies all three by default, and echo
+// cancellation removes whatever the laptop speakers play, so stimulus
+// audio was missing from the session video. Wraps getUserMedia so that
+// every audio request the recorder makes asks for these settings. Runs in
+// generateProtocol, before video-config first opens the camera.
+function installRawMicrophone() {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  if (window.__rawMicInstalled) return;
+  window.__rawMicInstalled = true;
+  const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = function (constraints) {
+    if (constraints && constraints.audio) {
+      const base = constraints.audio === true ? {} : constraints.audio;
+      // Copied rather than edited in place, so the caller's object is untouched.
+      constraints = Object.assign({}, constraints, {
+        audio: Object.assign({}, base, {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        }),
+      });
+    }
+    return orig(constraints);
+  };
 }
 
 // Item-experience checklist: shows the pictures small, in 2 rows of 6,
@@ -1420,29 +1485,51 @@ function installItemExperienceGrid() {
 }
 
 // Warms the browser cache with the trial stimuli while the parent is
-// still reading the setup instructions.
-
-function installStimulusPreload(imageUrls, firstVideoUrl) {
+// still reading the setup instructions: the trial images, every attention
+// getter clip AND its sound, and every trial label. Clips and sounds that
+// are not cached start late, and separately: the frameplayer logs an
+// attention getter's `audioStarted` when the audio element's play event
+// fires, not when sound is audible, so a sound that is still downloading can
+// lag the picture while the log shows them starting together. (A trial
+// label's `startAudio` is different: it is logged when play() resolves,
+// after buffering.)
+//
+// raw.githubusercontent.com serves files with max-age=300, so anything
+// fetched while the parent reads the instructions can be stale by the time
+// the trials begin, and every play then costs a revalidation round trip.
+// The warm-up therefore repeats every 4 minutes to keep the copies fresh.
+function installStimulusPreload(imageUrls, videoUrls, audioUrls) {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   if (window.__stimulusPreloadInstalled) return;
   window.__stimulusPreloadInstalled = true;
 
-  const held = [];
-  imageUrls.forEach(function (url) {
-    const img = new Image();
-    img.src = url;
-    held.push(img);
-  });
-
-  if (firstVideoUrl) {
-    const video = document.createElement('video');
-    video.preload = 'auto';
-    video.muted = true;
-    video.src = firstVideoUrl;
-    held.push(video);
+  function warm() {
+    const held = [];
+    imageUrls.forEach(function (url) {
+      const img = new Image();
+      img.src = url;
+      held.push(img);
+    });
+    audioUrls.forEach(function (url) {
+      const audio = document.createElement('audio');
+      audio.preload = 'auto';
+      audio.src = url;
+      held.push(audio);
+    });
+    videoUrls.forEach(function (url) {
+      const video = document.createElement('video');
+      video.preload = 'auto';
+      video.muted = true;
+      video.src = url;
+      held.push(video);
+    });
+    // Kept referenced so the browser does not discard them mid-download.
+    window.__preloadedStimuli = held;
   }
 
-  window.__preloadedStimuli = held;
+  warm();
+  // Stopped by the stop-session-recording frame once the last trial is over.
+  window.__stimulusPreloadTimer = window.setInterval(warm, 4 * 60 * 1000);
 }
 
 // Every distinct trial-image URL in this session's frames, taken from the
@@ -1463,24 +1550,35 @@ function trialImageUrls(trialFrames) {
   return urls;
 }
 
-// The first attention-getter clip in this session, for the same reason.
-function firstAttentionGetterUrl(trialFrames) {
+// Every distinct attention-getter clip and sound, plus every trial label,
+// in the order the session will need them (frames are built in trial order).
+function trialMediaUrls(trialFrames) {
+  const videos = [];
+  const audios = [];
+  const add = function (list, url) {
+    if (url && list.indexOf(url) === -1) list.push(url);
+  };
   for (const id of Object.keys(trialFrames)) {
     const frame = trialFrames[id];
     if (!frame || frame.kind !== 'group' || !frame.frameList) continue;
     for (const sub of frame.frameList) {
-      if (sub.kind === 'exp-lookit-video' && sub.video && sub.video.source && sub.video.source[0]) {
-        return sub.video.source[0].src;
+      if (sub.kind === 'exp-lookit-video') {
+        if (sub.video && sub.video.source && sub.video.source[0]) add(videos, sub.video.source[0].src);
+        if (sub.audio && sub.audio.source && sub.audio.source[0]) add(audios, sub.audio.source[0].src);
       }
+      // Trial label: exp-lookit-images-audio takes `audio` as an array.
+      if (Array.isArray(sub.audio)) sub.audio.forEach(function (a) { add(audios, a && a.src); });
     }
   }
-  return null;
+  return { videos: videos, audios: audios };
 }
 
 installVideoFillsFrame();
+  installSharpImageCorners();
   installPauseWhenHidden();
   installExitFullscreenOnExitSurvey();
   installItemExperienceGrid();
+  installRawMicrophone();
 
   const childSeed = getChildSeed(child);
   const sessionSeed = makeSessionSeed();
@@ -1490,7 +1588,8 @@ installVideoFillsFrame();
   const allPairs = getAllPairs();
   const plan = generateSessionPlan({ childSeed, sessionSeed }, allPairs);
   const { frames: trialFrames, sequence: trialSequence } = buildTrialFrames(plan);
-  installStimulusPreload(trialImageUrls(trialFrames), firstAttentionGetterUrl(trialFrames));
+  const media = trialMediaUrls(trialFrames);
+  installStimulusPreload(trialImageUrls(trialFrames), media.videos, media.audios);
 
   const frames = {
     'welcome-instructions': WELCOME_INSTRUCTIONS,

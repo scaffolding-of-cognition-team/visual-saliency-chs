@@ -65,7 +65,7 @@ SOUND_HOLD = 0.5
 # getter is exactly as large as a stimulus and lands exactly where one will.
 # We therefore derive everything from the trial-image layout.
 #
-# MUST STAY IN SYNC WITH src/config.js:
+# MUST STAY IN SYNC WITH the constants in dist/experiment.js:
 #   TRIAL_IMAGE_WIDTH_PERCENT        = 38
 #   TRIAL_IMAGE_MARGIN_PERCENT       = (7 / 445) * 100
 # The values are printed at run time so drift is visible.
@@ -88,7 +88,7 @@ ORBIT_RADIUS_PCT = ORBIT_RADIUS_DEG * DEG_TO_PCT
 
 WIDTH, HEIGHT = 1280, 720
 FPS = 60
-BG = (50, 50, 50)  # BACKGROUND_COLOR in src/config.js: Window.gray = 50
+BG = (50, 50, 50)  # BACKGROUND_COLOR in dist/experiment.js: Window.gray = 50
 
 
 def sigmoid(t):
